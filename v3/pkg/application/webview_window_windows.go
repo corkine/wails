@@ -38,6 +38,11 @@ var edgeMap = map[string]uintptr{
 	"nw-resize": w32.HTTOPLEFT,
 }
 
+const (
+	wmRestoreWebViewFocusAfterActivate = w32.WM_APP + 2049
+	imeActivationFocusDelay            = 25 * time.Millisecond
+)
+
 type windowsWebviewWindow struct {
 	requestCancellation      *windowsRequestCancellation
 	windowImpl               unsafe.Pointer
@@ -86,10 +91,9 @@ type windowsWebviewWindow struct {
 	contentProtectionApplied bool
 
 	focusingChromium bool
-	// focusHandoff records that focus was deliberately moved from the WebView
-	// to the host window by tabbing out of the page (#3783).
-	focusHandoff focusHandoff
-	onceDo       sync.Once
+	onceDo           sync.Once
+	imeMoveFocus     imeMoveFocusState
+	imeActivation    imeActivationFocusState
 
 	// Window move debouncer
 	moveDebouncer func(func())
@@ -1071,7 +1075,7 @@ func (w *windowsWebviewWindow) unminimise() {
 func (w *windowsWebviewWindow) maximise() {
 	w32.ShowWindow(w.hwnd, w32.SW_MAXIMIZE)
 	if w.chromium.GetController() != nil {
-		w.chromium.Focus()
+		w.focusChromiumForIME()
 	}
 }
 
@@ -1083,7 +1087,7 @@ func (w *windowsWebviewWindow) unmaximise() {
 func (w *windowsWebviewWindow) restore() {
 	w32.ShowWindow(w.hwnd, w32.SW_RESTORE)
 	if w.chromium.GetController() != nil {
-		w.chromium.Focus()
+		w.focusChromiumForIME()
 	}
 	w.enforceMinSizeConstraints()
 }
@@ -1153,7 +1157,7 @@ func (w *windowsWebviewWindow) fullscreen() {
 	w32.SetMenu(w.hwnd, 0)
 
 	if w.chromium.GetController() != nil {
-		w.chromium.Focus()
+		w.focusChromiumForIME()
 	}
 	w.parent.emit(events.Windows.WindowFullscreen)
 }
@@ -1216,7 +1220,35 @@ func (w *windowsWebviewWindow) isVisible() bool {
 	return style&w32.WS_VISIBLE != 0
 }
 
+// focusChromiumForIME covers all host-initiated Focus calls, including window
+// restore/maximise paths that can run inside a native move/size loop.
+func (w *windowsWebviewWindow) focusChromiumForIME() {
+	if w.imeMoveFocus.moving {
+		return
+	}
+	if w.chromium == nil || !w.chromium.IsReady() {
+		return
+	}
+	w.chromium.Focus()
+}
+
+func (w *windowsWebviewWindow) restoreIMEAfterMove() {
+	if !w.isActive() || w.isDisabled() || w.isMinimised() {
+		return
+	}
+	if w.chromium == nil || !w.chromium.IsReady() {
+		return
+	}
+	_ = w.chromium.NotifyParentWindowPositionChanged()
+	w.focusingChromium = true
+	defer func() { w.focusingChromium = false }()
+	w.focusChromiumForIME()
+}
+
 func (w *windowsWebviewWindow) focus() {
+	if w.imeMoveFocus.moving {
+		return
+	}
 	w32.SetForegroundWindow(w.hwnd)
 
 	if w.isDisabled() {
@@ -1235,37 +1267,8 @@ func (w *windowsWebviewWindow) focus() {
 	}
 
 	w.focusingChromium = true
-	w.chromium.Focus()
+	w.focusChromiumForIME()
 	w.focusingChromium = false
-}
-
-// restoreWebviewFocus moves focus back into the WebView when the window is
-// activated (Alt+Tab, taskbar, title bar click). Windows restores focus to the
-// WebView's child HWND on activation without the host receiving WM_SETFOCUS,
-// so the WebView controller is never told and the page stays unfocused.
-func (w *windowsWebviewWindow) restoreWebviewFocus() {
-	if !w.focusHandoff.shouldRestoreWebview() || w.isDisabled() || w.isMinimised() {
-		return
-	}
-	if w.chromium == nil || w.chromium.GetController() == nil {
-		return
-	}
-	w.focusingChromium = true
-	w.chromium.Focus()
-	w.focusingChromium = false
-}
-
-// moveFocusRequested handles the user tabbing out of the WebView. WebView2
-// would otherwise wrap focus inside the page, trapping the keyboard there
-// (#3783). Focus is handed to the native window; the next Tab re-enters.
-func (w *windowsWebviewWindow) moveFocusRequested(reason edge.COREWEBVIEW2_MOVE_FOCUS_REASON) bool {
-	next := reason == edge.COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT
-	previous := reason == edge.COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS
-	if !w.focusHandoff.tabOut(next, previous) {
-		return false
-	}
-	w32.SetFocus(w.hwnd)
-	return true
 }
 
 // printStyle takes a windows style and prints it in a human-readable format
@@ -1769,19 +1772,25 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 	switch msg {
 	case w32.WM_ACTIVATE:
 		if int(wparam&0xffff) == w32.WA_INACTIVE {
-			// Re-activating the window should return focus to the WebView.
-			w.focusHandoff.reset()
 			w.parent.emit(events.Windows.WindowInactive)
 		}
 		if int(wparam&0xffff) == w32.WA_ACTIVE {
 			getNativeApplication().currentWindowID = w.parent.id
-			w.restoreWebviewFocus()
 			w.parent.emit(events.Windows.WindowActive)
 		}
 		if int(wparam&0xffff) == w32.WA_CLICKACTIVE {
 			getNativeApplication().currentWindowID = w.parent.id
-			w.restoreWebviewFocus()
 			w.parent.emit(events.Windows.WindowClickActive)
+		}
+		if int(wparam&0xffff) != w32.WA_INACTIVE {
+			hwnd := w.hwnd
+			epoch := w.imeMoveFocus.epoch
+			// DefWindowProc first places keyboard focus on the native host. Re-enter
+			// the controller only after WebView2 and TSF observe activation, avoiding
+			// an immediate and a delayed MoveFocus for the same activation.
+			time.AfterFunc(imeActivationFocusDelay, func() {
+				w32.PostMessage(hwnd, wmRestoreWebViewFocusAfterActivate, epoch, 0)
+			})
 		}
 		// If we want to have a frameless window but with the default frame decorations, extend the DWM client area.
 		// This Option is not affected by returning 0 in WM_NCCALCSIZE.
@@ -1823,13 +1832,13 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 			return 1
 		}
 	case w32.WM_KILLFOCUS:
-		// The host no longer owns focus, including when the user clicks the page.
-		w.focusHandoff.reset()
 		if w.focusingChromium {
 			return 0
 		}
 		w.parent.emit(events.Windows.WindowKillFocus)
 	case w32.WM_ENTERSIZEMOVE:
+		// Set this before SetFocus: WM_SETFOCUS is dispatched re-entrantly.
+		w.imeMoveFocus.begin()
 		// This is needed to close open dropdowns when moving the window https://github.com/MicrosoftEdge/WebView2Feedback/issues/2290
 		w32.SetFocus(w.hwnd)
 		if int(w32.GetKeyState(w32.VK_LBUTTON))&(0x8000) != 0 {
@@ -1840,16 +1849,34 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 			w.parent.emit(events.Windows.WindowStartResize)
 		}
 	case w32.WM_EXITSIZEMOVE:
+		if w.imeMoveFocus.end() {
+			w.restoreIMEAfterMove()
+		}
 		if int(w32.GetKeyState(w32.VK_LBUTTON))&0x8000 != 0 {
 			w.parent.emit(events.Windows.WindowEndMove)
 		} else {
 			w.parent.emit(events.Windows.WindowEndResize)
 		}
 	case w32.WM_SETFOCUS:
-		if w.focusHandoff.shouldRestoreWebview() {
+		// DefWindowProc(WM_ACTIVATE) synchronously focuses the host before it
+		// returns. Let the delayed activation recovery perform the only
+		// controller MoveFocus after WebView2 and TSF have observed activation.
+		// Other WM_SETFOCUS sources keep their immediate focus behaviour.
+		if !w.imeActivation.suppressImmediateControllerFocus() {
 			w.focus()
 		}
 		w.parent.emit(events.Windows.WindowSetFocus)
+	case wmRestoreWebViewFocusAfterActivate:
+		if !w.imeMoveFocus.acceptsTimer(wparam) {
+			return 0
+		}
+		if w.isActive() && w.chromium != nil && w.chromium.IsReady() {
+			w.focusingChromium = true
+			w.focusChromiumForIME()
+			w.focusingChromium = false
+			_ = w.chromium.NotifyParentWindowPositionChanged()
+		}
+		return 0
 	case w32.WM_MOVE, w32.WM_MOVING:
 		_ = w.chromium.NotifyParentWindowPositionChanged()
 		w.moveDebouncer(func() {
@@ -1918,24 +1945,6 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 	case w32.WM_SYSKEYUP:
 		w.parent.emit(events.Windows.WindowKeyUp)
 	case w32.WM_KEYDOWN:
-		if wparam == w32.VK_TAB && w.chromium != nil && w.chromium.IsReady() {
-			// Focus is on the host window after tabbing out of the WebView;
-			// Tab / Shift+Tab re-enters it at the first / last element.
-			// Plain Tab re-entry takes precedence over user-defined Tab bindings;
-			// Ctrl+Tab remains available to shortcuts.
-			shift := int(w32.GetKeyState(w32.VK_SHIFT))&0x8000 != 0
-			ctrl := int(w32.GetKeyState(w32.VK_CONTROL))&0x8000 != 0
-			if previous, ok := w.focusHandoff.tabIn(shift, ctrl); ok {
-				var reason edge.COREWEBVIEW2_MOVE_FOCUS_REASON = edge.COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT
-				if previous {
-					reason = edge.COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS
-				}
-				w.focusingChromium = true
-				w.chromium.MoveFocus(reason)
-				w.focusingChromium = false
-				return 0
-			}
-		}
 		w.parent.emit(events.Windows.WindowKeyDown)
 		w.processKeyBinding(uint(wparam))
 	case w32.WM_KEYUP:
@@ -2267,6 +2276,10 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				return 0
 			}
 		}
+	}
+	if msg == w32.WM_ACTIVATE && int(wparam&0xffff) != w32.WA_INACTIVE {
+		w.imeActivation.beginDefaultActivation()
+		defer w.imeActivation.endDefaultActivation()
 	}
 	return w32.DefWindowProc(w.hwnd, msg, wparam, lparam)
 }
@@ -2629,7 +2642,8 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 	chromium.NavigationStartingCallback = w.navigationStarting
 	chromium.NavigationCompletedCallback = w.navigationCompleted
 	chromium.AcceleratorKeyCallback = w.processKeyBinding
-	chromium.MoveFocusRequestedCallback = w.moveFocusRequested
+	// Leave MoveFocusRequested unhandled so Tab wraps inside the WebView,
+	// matching beta.26-toolbox.1 instead of transferring focus to the host HWND.
 	chromium.ProcessFailedCallback = w.processFailed
 
 	if recovering {
