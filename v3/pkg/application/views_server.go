@@ -64,11 +64,16 @@ func (v *view) send(msg any) {
 		v.peer.cancel()
 	}
 }
+
 func (h *viewHub) expire(v *view, d time.Duration) {
+	if v.timer != nil {
+		v.timer.Stop()
+	}
 	gen := v.generation
-	v.timer = time.AfterFunc(d, func() {
+	var current *time.Timer
+	current = time.AfterFunc(d, func() {
 		h.Lock()
-		ok := h.views[v.key] == v && v.peer == nil && v.generation == gen && !v.closing
+		ok := current == v.timer && h.views[v.key] == v && v.peer == nil && v.generation == gen && !v.closing
 		if ok {
 			v.closing = true
 		}
@@ -77,7 +82,9 @@ func (h *viewHub) expire(v *view, d time.Duration) {
 			v.window.Close()
 		}
 	})
+	v.timer = current
 }
+
 func (w *serverWebviewWindow) change(action string) {
 	h := globalApplication.impl.(*serverApp).hub
 	if h == nil {
@@ -115,12 +122,20 @@ func (w *serverWebviewWindow) change(action string) {
 		v.send(control{Kind: "focus"})
 		return
 	}
-	if v.key != "main" && !v.pending && !v.closing && v.generation == 0 {
+	h.requestOpen(v)
+}
+
+// Show and Focus can arrive while the previous tab is in reconnect grace.
+// Preserve its key and ID. Only the first page to claim it gets a lease.
+// The caller holds h.Mutex.
+func (h *viewHub) requestOpen(v *view) {
+	if v.key != "main" && !v.pending && !v.closing {
 		v.pending = true
 		h.expire(v, 2*time.Minute)
 		h.views["main"].send(control{Kind: "open", Key: v.key, URL: v.url})
 	}
 }
+
 func (h *viewHub) claim(key, id string, p *peer) (*view, bool) {
 	h.Lock()
 	defer h.Unlock()
@@ -150,6 +165,7 @@ func (h *viewHub) claim(key, id string, p *peer) (*view, bool) {
 	}
 	return v, v.generation == 1
 }
+
 func (h *viewHub) detach(p *peer) {
 	h.Lock()
 	defer h.Unlock()
@@ -163,6 +179,7 @@ func (h *viewHub) detach(p *peer) {
 		h.expire(v, 20*time.Second)
 	}
 }
+
 func (h *viewHub) serve(c *websocket.Conn, r *http.Request) {
 	defer c.CloseNow()
 	ctx, cancel := context.WithCancel(r.Context())
@@ -199,8 +216,17 @@ func (h *viewHub) serve(c *websocket.Conn, r *http.Request) {
 			}
 		}
 	}()
+	heartbeat := time.NewTicker(25 * time.Second)
+	defer heartbeat.Stop()
 	for {
 		select {
+		case <-heartbeat.C:
+			ping, stop := context.WithTimeout(ctx, 10*time.Second)
+			err := c.Ping(ping)
+			stop()
+			if err != nil {
+				return
+			}
 		case <-ctx.Done():
 			return
 		case msg := <-p.out:
@@ -216,6 +242,7 @@ func (h *viewHub) serve(c *websocket.Conn, r *http.Request) {
 		}
 	}
 }
+
 func (h *viewHub) dispatch(e *CustomEvent) {
 	h.Lock()
 	defer h.Unlock()
@@ -225,6 +252,7 @@ func (h *viewHub) dispatch(e *CustomEvent) {
 		}
 	}
 }
+
 func (h *viewHub) authorize(r *http.Request, id string) (*WebviewWindow, bool) {
 	h.Lock()
 	defer h.Unlock()
@@ -250,6 +278,7 @@ func (h *viewHub) admit(id string) bool {
 	h.calls[id] = now.Add(15 * time.Minute)
 	return true
 }
+
 func (h *viewHub) prepare(w http.ResponseWriter, r *http.Request, req *RuntimeRequest) (context.Context, func(), error) {
 	win, ok := h.authorize(r, req.ClientID)
 	if !ok {
@@ -286,6 +315,7 @@ func (w *serverWebviewWindow) closeVetoed() {
 		w.view.closing = false
 	}
 }
+
 func (h *viewHub) shutdown() {
 	h.Lock()
 	defer h.Unlock()

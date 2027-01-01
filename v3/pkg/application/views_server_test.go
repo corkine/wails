@@ -59,3 +59,29 @@ func TestViewReplay(t *testing.T) {
 		t.Fatal("expired")
 	}
 }
+
+func TestReopenDuringGrace(t *testing.T) {
+	h := newHub("root")
+	defer h.shutdown()
+	v := &view{key: "child", window: &WebviewWindow{id: 9}, pending: true}
+	h.views[v.key] = v
+	initial := &peer{out: make(chan any, 8), cancel: func() {}}
+	if _, ok := h.claim(v.key, "one", initial); !ok {
+		t.Fatal("first claim")
+	}
+	h.detach(initial)
+	h.Lock()
+	previous := v.timer
+	h.requestOpen(v)
+	replacement := v.timer
+	h.requestOpen(v)
+	repeated := v.timer
+	h.Unlock()
+	if previous == replacement || replacement != repeated {
+		t.Fatal("incorrect pending timer")
+	}
+	second := &peer{out: make(chan any, 8), cancel: func() {}}
+	if got, first := h.claim(v.key, "two", second); got != v || first || v.generation != 2 {
+		t.Fatal("failed to reopen")
+	}
+}
