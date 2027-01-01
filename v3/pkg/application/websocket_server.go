@@ -79,6 +79,10 @@ func (b *WebSocketBroadcaster) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if s, ok := b.app.impl.(*serverApp); ok && s.hub != nil {
+		s.hub.serve(conn, r)
+		return
+	}
 	// Get runtime's clientId from query parameter
 	runtimeClientID := r.URL.Query().Get("clientId")
 
@@ -149,6 +153,12 @@ func (b *WebSocketBroadcaster) removeClient(conn *websocket.Conn, runtimeClientI
 // DispatchWailsEvent implements WailsEventListener interface.
 // It broadcasts the event to all connected WebSocket clients.
 func (b *WebSocketBroadcaster) DispatchWailsEvent(event *CustomEvent) {
+	if b.app != nil {
+		if s, ok := b.app.impl.(*serverApp); ok && s.hub != nil {
+			s.hub.dispatch(event)
+			return
+		}
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 

@@ -46,6 +46,7 @@ var objectNames = map[int]string{
 }
 
 type RuntimeRequest struct {
+	resolved Window
 	// Object identifies which Wails subsystem to call (Call=0, Clipboard=1, etc.)
 	// See objectNames in runtime.ts
 	Object int `json:"object"`
@@ -135,6 +136,9 @@ func (m *MessageProcessor) HandleRuntimeCallWithIDs(ctx context.Context, req *Ru
 }
 
 func (m *MessageProcessor) getTargetWindow(req *RuntimeRequest) (Window, string) {
+	if req.resolved != nil {
+		return req.resolved, req.resolved.Name()
+	}
 	// Check for browser window first (server mode)
 	if req.ClientID != "" {
 		if browserWindow := GetBrowserWindow(req.ClientID); browserWindow != nil {

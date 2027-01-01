@@ -136,6 +136,10 @@ type Options struct {
 
 // ServerOptions configures the HTTP server for headless mode.
 type ServerOptions struct {
+	// MainView enables logical windows when set to the main window name.
+	MainView string
+	// Middleware wraps all routes including the event WebSocket.
+	Middleware Middleware
 	// Host is the address to bind to.
 	// Default: "localhost" for security. Use "0.0.0.0" for all interfaces.
 	Host string

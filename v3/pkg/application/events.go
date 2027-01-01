@@ -49,8 +49,9 @@ var windowEvents = make(chan *windowEvent, 5)
 var menuItemClicked = make(chan uint, 5)
 
 type CustomEvent struct {
-	Name string `json:"name"`
-	Data any    `json:"data"`
+	target *WebviewWindow
+	Name   string `json:"name"`
+	Data   any    `json:"data"`
 
 	// Sender records the name of the window sending the event,
 	// or "" if sent from application.

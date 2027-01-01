@@ -147,6 +147,10 @@ func (t *HTTPTransport) Stop() error {
 	return nil
 }
 
+type viewContextKey struct{}
+type runtimePolicy interface {
+	prepare(http.ResponseWriter, *http.Request, *RuntimeRequest) (context.Context, func(), error)
+}
 type request struct {
 	Object *int            `json:"object"`
 	Method *int            `json:"method"`
@@ -335,14 +339,25 @@ func (t *HTTPTransport) processBody(rw http.ResponseWriter, r *http.Request, bod
 	windowName := r.Header.Get(webViewRequestHeaderWindowName)
 	clientId := r.Header.Get("x-wails-client-id")
 
-	resp, err := t.messageProcessor.HandleRuntimeCallWithIDs(r.Context(), &RuntimeRequest{
+	req := &RuntimeRequest{
 		Object:            *body.Object,
 		Method:            *body.Method,
 		Args:              &Args{body.Args},
 		WebviewWindowID:   uint32(windowId),
 		WebviewWindowName: windowName,
 		ClientID:          clientId,
-	})
+	}
+	ctx := r.Context()
+	if policy, ok := ctx.Value(viewContextKey{}).(runtimePolicy); ok {
+		var done func()
+		ctx, done, err = policy.prepare(rw, r, req)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusConflict)
+			return
+		}
+		defer done()
+	}
+	resp, err := t.messageProcessor.HandleRuntimeCallWithIDs(ctx, req)
 
 	if err != nil {
 		t.httpError(rw, err)

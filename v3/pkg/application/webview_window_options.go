@@ -78,6 +78,7 @@ const (
 )
 
 type WebviewWindowOptions struct {
+	LifecycleOnly bool // Server views without runtime access or business events.
 	// Name is a unique identifier that can be given to a window.
 	Name string
 

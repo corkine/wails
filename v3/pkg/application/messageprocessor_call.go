@@ -26,6 +26,9 @@ func (m *MessageProcessor) processCallCancelMethod(req *RuntimeRequest) (any, er
 	func() {
 		m.l.Lock()
 		defer m.l.Unlock()
+		if req.resolved != nil && !m.windowCalls[req.resolved.ID()][*callID] {
+			return
+		}
 		cancel = m.runningCalls[*callID]
 	}()
 
@@ -57,7 +60,10 @@ func (m *MessageProcessor) processCallMethod(ctx context.Context, req *RuntimeRe
 		}
 		m.Debug("Binding call started:", "id", *callID, "method", methodRef)
 
-		ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		if req.resolved == nil {
+			ctx = context.WithoutCancel(ctx)
+		}
+		ctx, cancel := context.WithCancel(ctx)
 
 		// Schedule cancel in case panics happen before starting the call.
 		cancelRequired := true

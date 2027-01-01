@@ -24,6 +24,7 @@ import (
 //
 //	go build -tags server
 type serverApp struct {
+	hub         *viewHub
 	app         *App
 	server      *http.Server
 	listener    net.Listener
@@ -35,7 +36,11 @@ type serverApp struct {
 // This function is only compiled when building with the "server" tag.
 func newPlatformApp(app *App) *serverApp {
 	app.info("Server mode enabled (built with -tags server)")
-	return &serverApp{
+	var hub *viewHub
+	if name := app.options.Server.MainView; name != "" {
+		hub = newHub(name)
+	}
+	return &serverApp{hub: hub,
 		app: app,
 	}
 }
@@ -148,6 +153,7 @@ func (h *serverApp) run() error {
 	// Wait for shutdown signal or error
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
 
 	select {
 	case err := <-errCh:
@@ -161,6 +167,10 @@ func (h *serverApp) run() error {
 	}
 
 	// Graceful shutdown
+	if h.hub != nil {
+		h.app.cancel()
+		h.hub.shutdown()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
@@ -223,6 +233,10 @@ func (h *serverApp) createHandler() http.Handler {
 	mux.HandleFunc("/wails/custom.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		w.WriteHeader(http.StatusOK)
+		if h.hub != nil {
+			w.Write(viewsJS)
+			return
+		}
 		w.Write([]byte(customJS))
 	})
 
@@ -238,7 +252,16 @@ func (h *serverApp) createHandler() http.Handler {
 
 	// A loopback bind is reachable only from this machine, so reject Host
 	// headers that a DNS-rebound page would send before any route runs.
-	return requireAllowedHost(mux, h.app, h.bindHost, h.app.options.Server)
+	var handler http.Handler = mux
+	if h.hub != nil {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), viewContextKey{}, h.hub)))
+		})
+	}
+	if wrap := h.app.options.Server.Middleware; wrap != nil {
+		handler = wrap(handler)
+	}
+	return requireAllowedHost(handler, h.app, h.bindHost, h.app.options.Server)
 }
 
 // destroy stops the server and cleans up.
@@ -490,6 +513,7 @@ func newWindowImpl(parent *WebviewWindow) *serverWebviewWindow {
 
 // serverWebviewWindow is a no-op webview window for server mode.
 type serverWebviewWindow struct {
+	view   *view
 	parent *WebviewWindow
 }
 
@@ -503,7 +527,7 @@ func (w *serverWebviewWindow) setMinSize(width, height int)    {}
 func (w *serverWebviewWindow) setMaxSize(width, height int)    {}
 func (w *serverWebviewWindow) execJS(js string)                {}
 func (w *serverWebviewWindow) setBackgroundColour(color RGBA)  {}
-func (w *serverWebviewWindow) run()                            {}
+func (w *serverWebviewWindow) run()                            { w.change("run") }
 func (w *serverWebviewWindow) center()                         {}
 func (w *serverWebviewWindow) size() (int, int)                { return 0, 0 }
 func (w *serverWebviewWindow) width() int                      { return 0 }
@@ -517,7 +541,7 @@ func (w *serverWebviewWindow) zoomIn()                         {}
 func (w *serverWebviewWindow) zoomOut()                        {}
 func (w *serverWebviewWindow) getZoom() float64                { return 1.0 }
 func (w *serverWebviewWindow) setZoom(zoom float64)            {}
-func (w *serverWebviewWindow) close()                          {}
+func (w *serverWebviewWindow) close()                          { w.change("close") }
 func (w *serverWebviewWindow) zoom()                           {}
 func (w *serverWebviewWindow) setHTML(html string)             {}
 func (w *serverWebviewWindow) on(eventID uint)                 {}
@@ -533,8 +557,8 @@ func (w *serverWebviewWindow) isFullscreen() bool              { return false }
 func (w *serverWebviewWindow) isNormal() bool                  { return true }
 func (w *serverWebviewWindow) isVisible() bool                 { return false }
 func (w *serverWebviewWindow) isFocused() bool                 { return false }
-func (w *serverWebviewWindow) focus()                          {}
-func (w *serverWebviewWindow) show()                           {}
+func (w *serverWebviewWindow) focus()                          { w.change("focus") }
+func (w *serverWebviewWindow) show()                           { w.change("show") }
 func (w *serverWebviewWindow) hide()                           {}
 func (w *serverWebviewWindow) getScreen() (*Screen, error) {
 	return nil, errors.New("screens not available in server mode")

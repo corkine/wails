@@ -260,7 +260,7 @@ func (w *WebviewWindow) SetMenu(menu *Menu) {
 func (w *WebviewWindow) EmitEvent(name string, data ...any) bool {
 	event := &CustomEvent{
 		Name:   name,
-		Sender: w.Name(),
+		Sender: w.Name(), target: w,
 	}
 
 	if len(data) == 1 {
@@ -1037,6 +1037,11 @@ func (w *WebviewWindow) HandleWindowEvent(id uint) {
 	for _, thisHook := range hooks {
 		thisHook.callback(thisEvent)
 		if thisEvent.IsCancelled() {
+			if id == uint(events.Common.WindowClosing) {
+				if impl, ok := w.impl.(interface{ closeVetoed() }); ok {
+					impl.closeVetoed()
+				}
+			}
 			return
 		}
 	}
